@@ -1,6 +1,13 @@
 # Prerequisites
 *.d
 
+# CMake / build artifacts
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+
 # Compiled Object files
 *.slo
 *.lo
