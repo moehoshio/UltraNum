@@ -68,3 +68,58 @@ ultranum::Numbar not_a_number = ultranum::Numbar("0") / ultranum::Numbar("0");
 ```
 
 `ultranum::Number` remains available as a compatibility alias for `ultranum::Numbar`.
+
+## Type interoperability
+
+UltraNum accepts the standard C++ numeric families directly:
+
+- every built-in integral type (signed and unsigned) for exact construction;
+- floating-point types for `Numbar` construction, including `NaN` and infinities;
+- floating-point input for `BigInt` when an explicitly truncated integer import is desired.
+
+```cpp
+ultranum::BigInt max_u64(std::numeric_limits<unsigned long long>::max());
+ultranum::Numbar exact_decimal(1.25); // 5/4
+```
+
+All common C++ string containers can be used for parsing or export as long as the numeric text itself is ASCII: `std::string`, `std::string_view`, C strings, `std::wstring`, `std::u16string`, `std::u32string`, and their string-view/C-string equivalents.
+
+```cpp
+ultranum::Numbar value(std::u16string(u"123.456"));
+std::wstring display = value.to_wstring();
+```
+
+### Truncating and non-truncating exports
+
+Conversions to native C++ numeric types return `ultranum::ConversionResult<T>`. Check `was_truncated()`/`exact()` before trusting the value; out-of-range integral exports saturate to the target limits, and fractional `Numbar` exports truncate toward zero.
+
+```cpp
+auto small = ultranum::BigInt("42").to_integral<int>();
+auto clipped = ultranum::BigInt("999999999999999999999999").to_integral<int>();
+if (clipped.was_truncated()) {
+    // warn the caller or choose a wider/exact representation
+}
+```
+
+For lossless movement of very large integers through standard containers, use decimal digit vectors. A leading `-1` marker can preserve a negative sign.
+
+```cpp
+std::vector<int> digits = {-1, 9, 8, 7, 6, 5};
+ultranum::BigInt huge(digits);
+std::vector<int> round_trip = huge.to_decimal_digits(true);
+```
+
+### Optional third-party integration
+
+Third-party numeric types are supported without adding a required dependency. Use `from_third_party()` for types that expose `to_string()` or `str()`, and `to_third_party<T>()` for targets constructible from `std::string`.
+
+```cpp
+// boost::multiprecision::cpp_int and similar types can be bridged this way
+// when their string conversion APIs are available.
+auto n = ultranum::Numbar::from_third_party(custom_number);
+auto exported = n.to_third_party<CustomNumber>();
+```
+
+### Operators
+
+`BigInt` and `Numbar` support the common arithmetic operator family: `+`, `-`, `*`, `/`, `%`, compound assignments, unary plus/minus, pre/post increment and decrement, and comparisons. `Numbar` modulo follows truncation-toward-zero quotient semantics (`lhs - rhs * trunc(lhs / rhs)`) and returns `NaN` for undefined special-value cases.

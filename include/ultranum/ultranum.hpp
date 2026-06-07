@@ -2,34 +2,123 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <iomanip>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace ultranum {
 
+namespace detail {
+
+template <typename T>
+struct dependent_false : std::false_type {};
+
+template <typename T, typename = void>
+struct has_to_string_method : std::false_type {};
+
+template <typename T>
+struct has_to_string_method<T, std::void_t<decltype(std::declval<const T&>().to_string())>> : std::true_type {};
+
+template <typename T, typename = void>
+struct has_str_method : std::false_type {};
+
+template <typename T>
+struct has_str_method<T, std::void_t<decltype(std::declval<const T&>().str())>> : std::true_type {};
+
+template <typename T>
+struct is_supported_character : std::integral_constant<bool,
+    std::is_same<T, char>::value || std::is_same<T, wchar_t>::value ||
+    std::is_same<T, char16_t>::value || std::is_same<T, char32_t>::value> {};
+
+template <typename CharT>
+std::string narrow_ascii(std::basic_string_view<CharT> text) {
+    std::string out;
+    out.reserve(text.size());
+    for (CharT ch : text) {
+        auto code = static_cast<unsigned long long>(ch);
+        if (code > 0x7fULL) {
+            throw std::invalid_argument("UltraNum: numeric text must use ASCII digits/signs/separators");
+        }
+        out.push_back(static_cast<char>(code));
+    }
+    return out;
+}
+
+template <typename CharT>
+std::basic_string<CharT> widen_ascii(std::string_view text) {
+    std::basic_string<CharT> out;
+    out.reserve(text.size());
+    for (char ch : text) {
+        out.push_back(static_cast<CharT>(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+template <typename T>
+struct ConversionResult {
+    T value{};
+    bool truncated = false;
+
+    [[nodiscard]] bool exact() const { return !truncated; }
+    [[nodiscard]] bool was_truncated() const { return truncated; }
+};
+
+} // namespace detail
+
+template <typename T>
+using ConversionResult = detail::ConversionResult<T>;
+
 class BigInt {
 public:
     BigInt() = default;
-    BigInt(long long value) { *this = value; }
-    explicit BigInt(std::string_view text) { read(text); }
 
-    BigInt& operator=(long long value) {
-        negative_ = value < 0;
-        digits_.clear();
-        unsigned long long magnitude = negative_
-            ? static_cast<unsigned long long>(-(value + 1)) + 1ULL
-            : static_cast<unsigned long long>(value);
-        while (magnitude != 0) {
-            digits_.push_back(static_cast<std::uint32_t>(magnitude % base));
-            magnitude /= base;
-        }
+    template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+    BigInt(T value) { assign_integral(value); }
+
+    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    explicit BigInt(T value) { assign_floating(value); }
+
+    explicit BigInt(std::string_view text) { read(text); }
+    explicit BigInt(const std::string& text) { read(std::string_view(text)); }
+    explicit BigInt(const char* text) { read(std::string_view(text)); }
+
+    template <typename CharT, typename Traits, typename Allocator,
+              typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit BigInt(const std::basic_string<CharT, Traits, Allocator>& text) {
+        read(detail::narrow_ascii(std::basic_string_view<CharT>(text.data(), text.size())));
+    }
+
+    template <typename CharT, typename Traits,
+              typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit BigInt(std::basic_string_view<CharT, Traits> text) {
+        read(detail::narrow_ascii(std::basic_string_view<CharT>(text.data(), text.size())));
+    }
+
+    template <typename CharT, typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit BigInt(const CharT* text) {
+        read(detail::narrow_ascii(std::basic_string_view<CharT>(text)));
+    }
+
+    explicit BigInt(const std::vector<int>& decimal_digits) { assign_decimal_digits(decimal_digits); }
+
+    template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+    BigInt& operator=(T value) {
+        assign_integral(value);
+        return *this;
+    }
+
+    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    BigInt& operator=(T value) {
+        assign_floating(value);
         return *this;
     }
 
@@ -49,6 +138,84 @@ public:
             out << std::setw(base_digits) << std::setfill('0') << digits_[i];
         }
         return out.str();
+    }
+
+    [[nodiscard]] std::wstring to_wstring() const { return detail::widen_ascii<wchar_t>(to_string()); }
+    [[nodiscard]] std::u16string to_u16string() const { return detail::widen_ascii<char16_t>(to_string()); }
+    [[nodiscard]] std::u32string to_u32string() const { return detail::widen_ascii<char32_t>(to_string()); }
+
+    [[nodiscard]] std::vector<int> to_decimal_digits(bool include_negative_marker = false) const {
+        std::vector<int> out;
+        std::string text = to_string();
+        out.reserve(text.size());
+        for (char ch : text) {
+            if (ch == '-') {
+                if (include_negative_marker) {
+                    out.push_back(-1);
+                }
+            } else {
+                out.push_back(ch - '0');
+            }
+        }
+        return out;
+    }
+
+    template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+    [[nodiscard]] ConversionResult<T> to_integral() const {
+        ConversionResult<T> result;
+        using Limits = std::numeric_limits<T>;
+        if (is_zero()) {
+            result.value = 0;
+            return result;
+        }
+        const BigInt min_value = BigInt(Limits::min());
+        const BigInt max_value = BigInt(Limits::max());
+        result.truncated = *this < min_value || *this > max_value;
+        if (result.truncated) {
+            result.value = is_negative() ? Limits::min() : Limits::max();
+            return result;
+        }
+        std::istringstream in(to_string());
+        if constexpr (std::is_signed<T>::value) {
+            long long parsed = 0;
+            in >> parsed;
+            result.value = static_cast<T>(parsed);
+        } else {
+            unsigned long long parsed = 0;
+            in >> parsed;
+            result.value = static_cast<T>(parsed);
+        }
+        return result;
+    }
+
+    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    [[nodiscard]] ConversionResult<T> to_floating() const {
+        ConversionResult<T> result;
+        std::istringstream in(to_string());
+        in >> result.value;
+        result.truncated = !std::isfinite(result.value) || BigInt(result.value) != *this;
+        return result;
+    }
+
+    template <typename ThirdParty>
+    [[nodiscard]] ThirdParty to_third_party() const {
+        static_assert(std::is_constructible<ThirdParty, std::string>::value,
+                      "Third-party target must be constructible from std::string");
+        return ThirdParty(to_string());
+    }
+
+    template <typename ThirdParty>
+    [[nodiscard]] static BigInt from_third_party(const ThirdParty& value) {
+        if constexpr (detail::has_to_string_method<ThirdParty>::value) {
+            return BigInt(std::string(value.to_string()));
+        } else if constexpr (detail::has_str_method<ThirdParty>::value) {
+            return BigInt(std::string(value.str()));
+        } else if constexpr (std::is_arithmetic<ThirdParty>::value) {
+            return BigInt(value);
+        } else {
+            static_assert(detail::dependent_false<ThirdParty>::value,
+                          "Third-party source must provide to_string(), str(), or be arithmetic");
+        }
     }
 
     void read(std::string_view text) {
@@ -241,6 +408,15 @@ public:
         return {quotient, remainder};
     }
 
+    BigInt& operator/=(const BigInt& other) { return *this = *this / other; }
+    BigInt& operator%=(const BigInt& other) { return *this = *this % other; }
+
+    BigInt& operator++() { return *this += BigInt(1); }
+    BigInt operator++(int) { BigInt old(*this); ++(*this); return old; }
+    BigInt& operator--() { return *this -= BigInt(1); }
+    BigInt operator--(int) { BigInt old(*this); --(*this); return old; }
+    BigInt operator+() const { return *this; }
+
     friend BigInt operator/(const BigInt& lhs, const BigInt& rhs) { return divmod(lhs, rhs).first; }
     friend BigInt operator%(const BigInt& lhs, const BigInt& rhs) { return divmod(lhs, rhs).second; }
 
@@ -255,6 +431,58 @@ private:
 
     std::vector<std::uint32_t> digits_;
     bool negative_ = false;
+
+    template <typename T>
+    void assign_integral(T value) {
+        digits_.clear();
+        negative_ = std::is_signed<T>::value && value < 0;
+        using Unsigned = typename std::make_unsigned<T>::type;
+        Unsigned magnitude = 0;
+        if constexpr (std::is_signed<T>::value) {
+            magnitude = negative_ ? static_cast<Unsigned>(-(value + 1)) + Unsigned(1) : static_cast<Unsigned>(value);
+        } else {
+            magnitude = value;
+        }
+        while (magnitude != 0) {
+            digits_.push_back(static_cast<std::uint32_t>(magnitude % base));
+            magnitude /= base;
+        }
+    }
+
+    template <typename T>
+    void assign_floating(T value) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("BigInt: cannot construct from non-finite floating point value");
+        }
+        value = std::trunc(value);
+        std::ostringstream out;
+        out << std::fixed << std::setprecision(0) << value;
+        read(out.str());
+    }
+
+    void assign_decimal_digits(const std::vector<int>& decimal_digits) {
+        if (decimal_digits.empty()) {
+            *this = 0;
+            return;
+        }
+        std::string text;
+        text.reserve(decimal_digits.size());
+        std::size_t begin = 0;
+        if (decimal_digits[0] == -1) {
+            text.push_back('-');
+            begin = 1;
+        }
+        for (std::size_t i = begin; i < decimal_digits.size(); ++i) {
+            if (decimal_digits[i] < 0 || decimal_digits[i] > 9) {
+                throw std::invalid_argument("BigInt: decimal digit vectors must contain 0..9, with optional leading -1 sign marker");
+            }
+            text.push_back(static_cast<char>('0' + decimal_digits[i]));
+        }
+        if (begin == decimal_digits.size()) {
+            throw std::invalid_argument("BigInt: missing decimal digits");
+        }
+        read(text);
+    }
 
     void trim() {
         while (!digits_.empty() && digits_.back() == 0) {
@@ -339,12 +567,49 @@ public:
     };
 
     Numbar() : numerator_(0), denominator_(1) {}
-    Numbar(long long value) : numerator_(value), denominator_(1) {}
+
+    template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+    Numbar(T value) : numerator_(value), denominator_(1) {}
+
+    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    explicit Numbar(T value) {
+        if (std::isnan(value)) {
+            *this = nan();
+        } else if (std::isinf(value)) {
+            *this = infinity(value < 0 ? -1 : 1);
+        } else {
+            std::ostringstream out;
+            out << std::setprecision(std::numeric_limits<T>::max_digits10) << value;
+            parse(out.str());
+        }
+    }
+
     Numbar(BigInt numerator, BigInt denominator = BigInt(1))
         : numerator_(std::move(numerator)), denominator_(std::move(denominator)) {
         normalize();
     }
     explicit Numbar(std::string_view text) { parse(text); }
+    explicit Numbar(const std::string& text) { parse(std::string_view(text)); }
+    explicit Numbar(const char* text) { parse(std::string_view(text)); }
+
+    template <typename CharT, typename Traits, typename Allocator,
+              typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit Numbar(const std::basic_string<CharT, Traits, Allocator>& text) {
+        parse(detail::narrow_ascii(std::basic_string_view<CharT>(text.data(), text.size())));
+    }
+
+    template <typename CharT, typename Traits,
+              typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit Numbar(std::basic_string_view<CharT, Traits> text) {
+        parse(detail::narrow_ascii(std::basic_string_view<CharT>(text.data(), text.size())));
+    }
+
+    template <typename CharT, typename std::enable_if<detail::is_supported_character<CharT>::value && !std::is_same<CharT, char>::value, int>::type = 0>
+    explicit Numbar(const CharT* text) {
+        parse(detail::narrow_ascii(std::basic_string_view<CharT>(text)));
+    }
+
+    explicit Numbar(const std::vector<int>& decimal_digits) : numerator_(decimal_digits), denominator_(1) {}
 
     [[nodiscard]] static Numbar infinity(int sign = 1) {
         Numbar value;
@@ -411,6 +676,91 @@ public:
         return result;
     }
 
+    [[nodiscard]] std::wstring to_wstring(std::size_t max_fraction_digits = 50, bool trim_trailing_zeros = true) const {
+        return detail::widen_ascii<wchar_t>(to_string(max_fraction_digits, trim_trailing_zeros));
+    }
+    [[nodiscard]] std::u16string to_u16string(std::size_t max_fraction_digits = 50, bool trim_trailing_zeros = true) const {
+        return detail::widen_ascii<char16_t>(to_string(max_fraction_digits, trim_trailing_zeros));
+    }
+    [[nodiscard]] std::u32string to_u32string(std::size_t max_fraction_digits = 50, bool trim_trailing_zeros = true) const {
+        return detail::widen_ascii<char32_t>(to_string(max_fraction_digits, trim_trailing_zeros));
+    }
+
+    [[nodiscard]] std::vector<int> to_decimal_digits(bool include_negative_marker = false) const {
+        ensure_finite("Numbar::to_decimal_digits");
+        if (denominator_ != BigInt(1)) {
+            throw std::domain_error("Numbar::to_decimal_digits: value is not an integer; use to_string() for decimals");
+        }
+        return numerator_.to_decimal_digits(include_negative_marker);
+    }
+
+    template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+    [[nodiscard]] ConversionResult<T> to_integral() const {
+        ConversionResult<T> result;
+        if (is_nan()) {
+            result.truncated = true;
+            result.value = 0;
+            return result;
+        }
+        if (kind_ == Kind::positive_infinity) {
+            result.truncated = true;
+            result.value = std::numeric_limits<T>::max();
+            return result;
+        }
+        if (kind_ == Kind::negative_infinity) {
+            result.truncated = true;
+            result.value = std::numeric_limits<T>::min();
+            return result;
+        }
+        BigInt quotient = numerator_ / denominator_;
+        result = quotient.template to_integral<T>();
+        result.truncated = result.truncated || (numerator_ % denominator_) != BigInt(0);
+        return result;
+    }
+
+    template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+    [[nodiscard]] ConversionResult<T> to_floating(std::size_t max_fraction_digits = 128) const {
+        ConversionResult<T> result;
+        if (is_nan()) {
+            result.value = std::numeric_limits<T>::quiet_NaN();
+            result.truncated = true;
+            return result;
+        }
+        if (kind_ == Kind::positive_infinity) {
+            result.value = std::numeric_limits<T>::infinity();
+            return result;
+        }
+        if (kind_ == Kind::negative_infinity) {
+            result.value = -std::numeric_limits<T>::infinity();
+            return result;
+        }
+        std::istringstream in(to_string(max_fraction_digits, false));
+        in >> result.value;
+        result.truncated = !std::isfinite(result.value) || Numbar(result.value) != *this;
+        return result;
+    }
+
+    template <typename ThirdParty>
+    [[nodiscard]] ThirdParty to_third_party(std::size_t max_fraction_digits = 50, bool trim_trailing_zeros = true) const {
+        static_assert(std::is_constructible<ThirdParty, std::string>::value,
+                      "Third-party target must be constructible from std::string");
+        return ThirdParty(to_string(max_fraction_digits, trim_trailing_zeros));
+    }
+
+    template <typename ThirdParty>
+    [[nodiscard]] static Numbar from_third_party(const ThirdParty& value) {
+        if constexpr (detail::has_to_string_method<ThirdParty>::value) {
+            return Numbar(std::string(value.to_string()));
+        } else if constexpr (detail::has_str_method<ThirdParty>::value) {
+            return Numbar(std::string(value.str()));
+        } else if constexpr (std::is_arithmetic<ThirdParty>::value) {
+            return Numbar(value);
+        } else {
+            static_assert(detail::dependent_false<ThirdParty>::value,
+                          "Third-party source must provide to_string(), str(), or be arithmetic");
+        }
+    }
+
     [[nodiscard]] std::string to_fraction_string() const {
         if (!is_finite()) {
             return to_string();
@@ -471,10 +821,29 @@ public:
         return Numbar(lhs.numerator_ * rhs.denominator_, lhs.denominator_ * rhs.numerator_);
     }
 
+    friend Numbar operator%(const Numbar& lhs, const Numbar& rhs) {
+        if (lhs.is_nan() || rhs.is_nan() || lhs.is_infinite() || rhs.is_zero()) {
+            return nan();
+        }
+        if (rhs.is_infinite()) {
+            return lhs;
+        }
+        Numbar quotient = lhs / rhs;
+        BigInt truncated = quotient.numerator_ / quotient.denominator_;
+        return lhs - rhs * Numbar(truncated);
+    }
+
     Numbar& operator+=(const Numbar& other) { return *this = *this + other; }
     Numbar& operator-=(const Numbar& other) { return *this = *this - other; }
     Numbar& operator*=(const Numbar& other) { return *this = *this * other; }
     Numbar& operator/=(const Numbar& other) { return *this = *this / other; }
+    Numbar& operator%=(const Numbar& other) { return *this = *this % other; }
+
+    Numbar& operator++() { return *this += Numbar(1); }
+    Numbar operator++(int) { Numbar old(*this); ++(*this); return old; }
+    Numbar& operator--() { return *this -= Numbar(1); }
+    Numbar operator--(int) { Numbar old(*this); --(*this); return old; }
+    Numbar operator+() const { return *this; }
 
     friend Numbar operator-(const Numbar& value) {
         if (value.kind_ == Kind::positive_infinity) {
